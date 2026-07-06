@@ -12,6 +12,8 @@ export interface ProductImage {
   height?: number;
   alt?: string;
   source: ImageSource;
+  /** Relative product-likeness score from imageScore (higher = more likely the product). */
+  score?: number;
 }
 
 export interface ProductData {
@@ -32,6 +34,11 @@ export interface ProductData {
   primaryImage?: string;
   /** high = JSON-LD/Shopify structured data; medium = OG/microdata; low = DOM heuristics only. */
   confidence: 'high' | 'medium' | 'low';
+  /**
+   * Trust in `primaryImage` being the correct product photo (distinct from data
+   * `confidence`). low = the caller should not run similarity search on it.
+   */
+  imageConfidence: 'high' | 'medium' | 'low';
   /** Which extractors contributed (for debugging/observability). */
   sources: ImageSource[];
   blocked: boolean;

@@ -2,11 +2,12 @@ import '../core/http.js'; // installs the shared keep-alive fetch dispatcher
 import { config } from '../core/config.js';
 import { logger } from '../core/logger.js';
 import { looksBlockedHtml } from '../capture/block.js';
-import { dedupeImages } from './normalize.js';
 import { readSignalsFromHtml, parseSignals } from './structured.js';
 import { extractNextProductObject, nextProductToData } from './nextflight.js';
 import { shopifyJsonUrl, parseShopifyJson } from './shopify.js';
-import type { ImageSource, ProductData, ProductImage } from './types.js';
+import { scoreCandidates } from './imageScore.js';
+import { parseVariantWord } from './variant.js';
+import type { ProductData, ProductImage } from './types.js';
 
 /**
  * Plain-HTTP extraction (no browser). Most commerce PDPs server-render the data
@@ -22,14 +23,6 @@ const CHROME_UA =
 // first ~1.5 MB; reading further is wasted network + decode on pathological pages.
 const MAX_HTML_BYTES = 1_500_000;
 
-const SOURCE_RANK: Record<ImageSource, number> = {
-  shopify: 0,
-  nextflight: 1,
-  jsonld: 2,
-  og: 3,
-  microdata: 4,
-  dom: 5,
-};
 const first = <T>(...vals: (T | undefined)[]): T | undefined => vals.find((v) => v != null);
 function hostOf(url: string | undefined): string | null {
   if (!url) return null;
@@ -135,12 +128,15 @@ export async function fastExtract(
   let shopify = await shopifyEarly;
   if (!shopify && finalUrl !== url) shopify = await fetchShopify(finalUrl);
 
-  const allImages: ProductImage[] = [
+  const candidates: ProductImage[] = [
     ...(shopify?.images ?? []),
     ...(next?.images ?? []).map((u) => ({ url: u, source: 'nextflight' as const })),
     ...structured.images,
-  ].sort((a, b) => SOURCE_RANK[a.source] - SOURCE_RANK[b.source]);
-  const images = dedupeImages(allImages, maxImages);
+  ];
+  const { images, primaryImage, imageConfidence } = scoreCandidates(candidates, {
+    variantWord: parseVariantWord(url),
+    maxImages,
+  });
 
   const title = first(shopify?.title, next?.title, structured.title);
   // Nothing usable → defer to the browser fallback.
@@ -167,8 +163,9 @@ export async function fastExtract(
     color: first(structured.color, next?.color),
     sizes: first(shopify?.sizes, next?.sizes, structured.sizes),
     images,
-    primaryImage: images[0]?.url,
+    primaryImage,
     confidence,
+    imageConfidence,
     sources,
     blocked: false,
     httpStatus: status,

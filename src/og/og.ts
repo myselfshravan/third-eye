@@ -2,10 +2,16 @@ import '../core/http.js'; // installs the shared keep-alive fetch dispatcher
 import { config } from '../core/config.js';
 import { logger } from '../core/logger.js';
 import { absolutize } from '../extract/normalize.js';
+import { readSignalsFromHtml, parseSignals } from '../extract/structured.js';
+import { scoreCandidates } from '../extract/imageScore.js';
+import { parseVariantWord } from '../extract/variant.js';
 import { looksBlockedHtml } from '../capture/block.js';
 import { getBrowserPool } from '../capture/browserPool.js';
 import { buildContextOptions } from '../capture/capture.js';
 import type { CaptureOptions } from '../core/schema.js';
+import type { ProductData } from '../extract/types.js';
+
+type Confidence = ProductData['imageConfidence'];
 
 const CHROME_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -57,11 +63,11 @@ export function parseOgImage(html: string, baseUrl: string): string | null {
 }
 
 /**
- * Fast path: plain HTTP fetch, streamed and aborted as soon as og:image is found
- * (or </head> / byte cap is hit) — so latency ≈ TTFB + first chunk, never the
- * whole page. No browser involved.
+ * Fast path: plain HTTP fetch, streamed and capped at </head> or the byte limit.
+ * We read the head (not just the first og:image) so the picker also sees JSON-LD
+ * / microdata and can choose the real product image over a promo/logo og:image.
  */
-async function fetchOgImage(url: string): Promise<{ image: string | null; blocked: boolean }> {
+async function fetchHtml(url: string): Promise<{ html: string; finalUrl: string; blocked: boolean }> {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), config.og.fetchTimeoutMs);
   try {
@@ -78,7 +84,7 @@ async function fetchOgImage(url: string): Promise<{ image: string | null; blocke
 
     if (!res.body) {
       const text = await res.text().catch(() => '');
-      return { image: parseOgImage(text, finalUrl), blocked: looksBlockedHtml(text, res.status) };
+      return { html: text, finalUrl, blocked: looksBlockedHtml(text, res.status) };
     }
 
     const reader = res.body.getReader();
@@ -91,18 +97,16 @@ async function fetchOgImage(url: string): Promise<{ image: string | null; blocke
         if (done) break;
         bytes += value.byteLength;
         html += decoder.decode(value, { stream: true });
-        if (parseOgImage(html, finalUrl)) break; // found it — stop early
         if (/<\/head>/i.test(html) || bytes >= config.og.maxBytes) break;
       }
     } finally {
       ac.abort(); // stop downloading the remainder
     }
 
-    const image = parseOgImage(html, finalUrl);
-    return { image, blocked: !image && looksBlockedHtml(html, res.status) };
+    return { html, finalUrl, blocked: looksBlockedHtml(html, res.status) };
   } catch (err) {
     logger.debug({ err: String(err), url }, 'og fast fetch failed');
-    return { image: null, blocked: true }; // network/timeout → let the browser try
+    return { html: '', finalUrl: url, blocked: true }; // network/timeout → let the browser try
   } finally {
     clearTimeout(timer);
   }
@@ -138,6 +142,7 @@ async function browserOgImage(url: string): Promise<string | null> {
 // ── TTL + LRU cache (key-agnostic: og:image depends only on the URL) ──────────
 interface Entry {
   image: string | null;
+  confidence: Confidence;
   expires: number;
 }
 const cache = new Map<string, Entry>();
@@ -162,9 +167,9 @@ function cacheGet(key: string): Entry | undefined {
   cache.set(key, e);
   return e;
 }
-function cacheSet(key: string, image: string | null): void {
+function cacheSet(key: string, image: string | null, confidence: Confidence): void {
   const ttl = (image ? config.og.cacheTtlSeconds : config.og.negativeTtlSeconds) * 1000;
-  cache.set(key, { image, expires: Date.now() + ttl });
+  cache.set(key, { image, confidence, expires: Date.now() + ttl });
   while (cache.size > config.og.cacheMax) {
     const oldest = cache.keys().next().value;
     if (oldest === undefined) break;
@@ -176,23 +181,33 @@ function cacheSet(key: string, image: string | null): void {
  * Orchestrator: cache → fast HTTP → (on miss/blocked) browser fallback.
  * Returns the og:image URL (or null) and which tier produced it.
  */
-export async function getOgImage(url: string): Promise<{ image: string | null; source: OgSource }> {
+export async function getOgImage(
+  url: string,
+): Promise<{ image: string | null; source: OgSource; imageConfidence: Confidence }> {
   const key = normalizeKey(url);
   const cached = cacheGet(key);
-  if (cached) return { image: cached.image, source: 'cache' };
+  if (cached) return { image: cached.image, source: 'cache', imageConfidence: cached.confidence };
 
-  const fast = await fetchOgImage(url);
-  if (fast.image) {
-    cacheSet(key, fast.image);
-    return { image: fast.image, source: 'fetch' };
+  const fetched = await fetchHtml(url);
+  if (fetched.html) {
+    const structured = parseSignals(readSignalsFromHtml(fetched.html), fetched.finalUrl);
+    const scored = scoreCandidates(structured.images, {
+      variantWord: parseVariantWord(url),
+      maxImages: 1,
+    });
+    if (scored.primaryImage) {
+      cacheSet(key, scored.primaryImage, scored.imageConfidence);
+      return { image: scored.primaryImage, source: 'fetch', imageConfidence: scored.imageConfidence };
+    }
   }
 
-  if (fast.blocked && config.og.browserFallback) {
+  if (fetched.blocked && config.og.browserFallback) {
     const image = await browserOgImage(url).catch(() => null);
-    cacheSet(key, image);
-    return { image, source: 'browser' };
+    const conf: Confidence = image ? 'medium' : 'low';
+    cacheSet(key, image, conf);
+    return { image, source: 'browser', imageConfidence: conf };
   }
 
-  cacheSet(key, null);
-  return { image: null, source: 'fetch' };
+  cacheSet(key, null, 'low');
+  return { image: null, source: 'fetch', imageConfidence: 'low' };
 }

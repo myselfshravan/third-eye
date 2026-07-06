@@ -23,6 +23,19 @@ interface RawCard {
 
 const PRODUCT_HREF = /\/(products?|p|pd|dp|item|details|prod)\//i;
 
+// PDP-shaped URL: a product path segment, a `-p1234567.html`/`/buy` tail, or a
+// long numeric id. Used to guard against treating a category page's hero banner
+// as "the product".
+const PDP_URL = /(\/(products?|p|pd|dp|item|details|prod|sku|style|dp)\/[^/]+|[-/]p?\d{6,}(?:\.html)?(?:$|[/?])|\/buy(?:$|[/?]))/i;
+
+export function looksLikePdp(url: string): boolean {
+  try {
+    return PDP_URL.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
+
 export async function extractListing(opts: CaptureOptions & { maxImages?: number }): Promise<ListingData> {
   const startedAt = Date.now();
   const limit = opts.maxImages ?? config.extract.maxImages * 8; // listings hold many

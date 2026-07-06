@@ -24,22 +24,27 @@ export async function extractHeuristic(page: Page, base: string, limit: number):
     const viewH = window.innerHeight || 800;
     const inChrome = (el: Element) =>
       !!el.closest('header,footer,nav,[role="banner"],[role="navigation"]');
+    // "related / you may also like / upsell" carousels hold OTHER products.
+    const inRelated = (el: Element) =>
+      !!el.closest(
+        '[class*="related" i],[class*="recommend" i],[class*="you-may" i],[class*="also-like" i],[class*="similar" i],[class*="upsell" i],[class*="cross-sell" i],[id*="related" i],[id*="recommend" i]',
+      );
     const galleryHint =
-      /gallery|carousel|product|media|slider|thumbnail|zoom|main-image|pdp/i;
+      /gallery|carousel|product|media|slider|swiper|keen|splide|thumbnail|zoom|main-image|pdp/i;
 
     const imgs: RawImg[] = [];
     document.querySelectorAll('img').forEach((img) => {
       const r = img.getBoundingClientRect();
       const w = r.width || img.naturalWidth || 0;
       const h = r.height || img.naturalHeight || 0;
-      if (w < 150 || h < 150) return; // skip icons/thumbnails
-      if (inChrome(img)) return; // skip header/footer/nav imagery
+      if (w < 240 || h < 240) return; // product photos are 300px+; skip icons/thumbs/logos
+      if (inChrome(img) || inRelated(img)) return; // skip nav + other-product imagery
       const ratio = w / h;
       if (ratio > 4 || ratio < 0.2) return; // skip banners/spacers
       const container = img.closest('[class],[id]');
       const inGallery =
         !!img.closest(
-          '[class*="gallery" i],[class*="carousel" i],[class*="product" i],[class*="media" i],[id*="product" i]',
+          '[class*="gallery" i],[class*="carousel" i],[class*="product" i],[class*="media" i],[class*="slider" i],[class*="swiper" i],[class*="image" i],[id*="product" i],[id*="gallery" i]',
         ) || (container ? galleryHint.test(`${container.className} ${container.id}`) : false);
       imgs.push({
         src: img.currentSrc || img.src || img.getAttribute('data-src') || '',

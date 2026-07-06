@@ -3,22 +3,14 @@ import { getBrowserPool } from '../capture/browserPool.js';
 import { buildContextOptions, preparePage } from '../capture/capture.js';
 import { Errors } from '../core/errors.js';
 import type { CaptureOptions } from '../core/schema.js';
-import type { ImageSource, ProductData, ProductImage } from './types.js';
+import type { ProductData, ProductImage } from './types.js';
 import { extractStructured } from './structured.js';
 import { extractShopify } from './shopify.js';
 import { extractHeuristic } from './heuristics.js';
 import { fastExtract } from './fastFetch.js';
-import { dedupeImages } from './normalize.js';
-
-/** Image-source precedence for ranking/dedupe (lower = higher trust). */
-const SOURCE_RANK: Record<ImageSource, number> = {
-  shopify: 0,
-  nextflight: 1,
-  jsonld: 2,
-  og: 3,
-  microdata: 4,
-  dom: 5,
-};
+import { scoreCandidates } from './imageScore.js';
+import { parseVariantWord } from './variant.js';
+import { looksLikePdp } from './plp.js';
 
 const first = <T>(...vals: (T | undefined)[]): T | undefined => vals.find((v) => v != null);
 
@@ -38,7 +30,9 @@ export async function extractProduct(opts: CaptureOptions & { maxImages?: number
   // data). A medium/og-only hit might be a JS-rendered SPA whose gallery only
   // appears in the browser — fall through, but keep `fast` as a floor below.
   const fast = await fastExtract(opts.url, maxImages).catch(() => null);
-  if (fast && fast.confidence === 'high' && fast.images.length) return fast;
+  // Escalate to the browser only when the fast tier can't be trusted for the
+  // primary image; a high/medium image is usable and skips the ~seconds render.
+  if (fast && fast.imageConfidence !== 'low' && fast.images.length) return fast;
 
   // ── Fallback: browser (JS-rendered SPAs, or when the fast tier found nothing) ─
   const pool = getBrowserPool();
@@ -50,13 +44,16 @@ export async function extractProduct(opts: CaptureOptions & { maxImages?: number
 
     const structured = await extractStructured(page, finalUrl);
     const shopify = await extractShopify(page, finalUrl);
-    // Heuristics are cheap and act as a safety net; always gather, rank last.
+    // Heuristics are cheap and act as a safety net; always gather.
     const domImages = await extractHeuristic(page, finalUrl, maxImages).catch(() => []);
 
-    const allImages: ProductImage[] = [...shopify.images, ...structured.images, ...domImages].sort(
-      (a, b) => SOURCE_RANK[a.source] - SOURCE_RANK[b.source],
-    );
-    const images = dedupeImages(allImages, maxImages);
+    const candidates: ProductImage[] = [...shopify.images, ...structured.images, ...domImages];
+    const isPlp = !looksLikePdp(finalUrl) && !shopify.matched && !structured.hadJsonLd;
+    const { images, primaryImage, imageConfidence } = scoreCandidates(candidates, {
+      variantWord: parseVariantWord(opts.url),
+      isPlp,
+      maxImages,
+    });
 
     const sources = [...new Set(images.map((i) => i.source))];
     const confidence: ProductData['confidence'] =
@@ -79,8 +76,9 @@ export async function extractProduct(opts: CaptureOptions & { maxImages?: number
       color: structured.color,
       sizes: first(shopify.sizes, structured.sizes),
       images,
-      primaryImage: images[0]?.url,
+      primaryImage,
       confidence,
+      imageConfidence,
       sources,
       blocked,
       httpStatus,
@@ -99,8 +97,15 @@ export async function extractProduct(opts: CaptureOptions & { maxImages?: number
     if (fast) return fast; // browser failed (e.g. blocked) but the fast tier had something
     throw err;
   });
-  // Never regress below the fast tier: if the browser found fewer images (e.g. it
-  // was blocked, or the SPA didn't yield more), keep the fast result.
-  if (fast && fast.images.length > browserResult.images.length) return fast;
+  // Keep whichever tier we trust more; tiebreak on image count. Guards against the
+  // browser (blocked/SPA-empty) regressing below a usable fast result.
+  if (fast && preferFast(fast, browserResult)) return fast;
   return browserResult;
+}
+
+const TRUST_RANK: Record<ProductData['imageConfidence'], number> = { high: 2, medium: 1, low: 0 };
+function preferFast(fast: ProductData, browser: ProductData): boolean {
+  const df = TRUST_RANK[fast.imageConfidence] - TRUST_RANK[browser.imageConfidence];
+  if (df !== 0) return df > 0;
+  return fast.images.length > browser.images.length;
 }

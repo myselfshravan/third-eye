@@ -21,17 +21,18 @@ export async function registerOgRoutes(app: FastifyInstance): Promise<void> {
     schema: { querystring: Query },
     handler: async (req, reply) => {
       const { url } = req.query as z.infer<typeof Query>;
-      const { image, source } = await getOgImage(url);
+      const { image, source, imageConfidence } = await getOgImage(url);
 
       reply.header('x-og-source', source);
       reply.header('x-cache', source === 'cache' ? 'HIT' : 'MISS');
+      reply.header('x-image-confidence', imageConfidence);
       if (!image) {
         // Don't cache misses at the edge for long; the engine already negative-caches.
         reply.header('cache-control', 'public, max-age=60');
-        throw Errors.notFound('No og:image found for this URL');
+        throw Errors.notFound('No product image found for this URL');
       }
       reply.header('cache-control', `public, max-age=${config.og.cacheTtlSeconds}`);
-      return reply.send({ image });
+      return reply.send({ image, imageConfidence });
     },
   });
 }

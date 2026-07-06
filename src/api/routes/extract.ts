@@ -65,6 +65,7 @@ export async function registerExtractRoutes(app: FastifyInstance): Promise<void>
               .header('content-type', img.contentType)
               .header('x-image-source', product.sources[0] ?? 'unknown')
               .header('x-extract-confidence', product.confidence)
+              .header('x-image-confidence', product.imageConfidence)
               .send(img.buffer);
           }
         }
