@@ -185,7 +185,31 @@ curl -s "https://your-host/v1/og?url=https://bluorng.com/products/flyway-linen-s
 `POST /v1/extract` · `POST /v1/extract/async` · `POST /v1/extract/listing` ·
 `GET /v1/og` · `GET /v1/jobs/:id` · `POST /v1/bulk` · `GET /healthz` · `GET /readyz` · `GET /metrics`
 
-## How it works (deep dive)
+## How it works
+
+```mermaid
+flowchart LR
+    C[Client] -->|x-api-key| API[Fastify API<br/>auth · rate limit · zod]
+    API -->|sync| X{/v1/extract}
+    API -->|async / bulk| Q[(Redis / BullMQ)] --> W[Worker]
+    X --> F[Fast tier<br/>plain HTTP: JSON-LD · Shopify · Next.js RSC · OG]
+    F -->|high/medium confidence| R[Scored product images<br/>+ title/brand/price/sizes]
+    F -->|low confidence| P[Warm Patchright pool<br/>stealth Chromium]
+    API -->|/v1/screenshot| P
+    W --> P
+    P --> RO[Readiness oracle<br/>network-idle · fonts · lazy-load · canvas first-frame]
+    RO --> E[Structured + Shopify + DOM heuristics<br/>candidate scoring + trust gate]
+    RO --> S[PNG / JPEG / WebP / PDF]
+    E --> R
+    S --> ST[(none / local / S3)]
+```
+
+Extraction is **two-tier**: a sub-second HTTP fast path handles most server-rendered
+product pages (and slips past bot-walls that block headless browsers); only
+low-confidence results escalate to the stealth browser, and the better of the two
+tiers wins.
+
+### Deep dive
 The interesting engineering and the hard cases (Flutter/CanvasKit, when-is-a-page-
 ready, full-page stitching, memory) are documented in [CLAUDE.md](CLAUDE.md).
 
